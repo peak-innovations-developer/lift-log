@@ -58,6 +58,12 @@ h2{font-size:18px;margin:18px 0 8px}
 .last{font-size:13px;color:var(--mut);margin:6px 0 4px}
 .last b{color:var(--text);font-weight:600}
 .swapnote{background:#3a2e12;color:#f5d28a;border-radius:10px;padding:8px 10px;font-size:14px;display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0}
+.sugnote{border-radius:10px;padding:8px 10px;font-size:14px;display:flex;align-items:center;gap:8px;margin:6px 0}
+.sugnote span{flex:1}
+.sugnote.up{background:#12301f;color:#9be3b8}.sugnote.down{background:#3a2e12;color:#f5d28a}
+.sugnote button{padding:6px 12px;font-weight:600}
+.sugnote.up .y{background:var(--good);color:#06210f}.sugnote.down .y{background:var(--warn);color:#241a00}
+.sugnote .x{background:none;color:inherit;padding:6px}
 .swapnote button{background:var(--warn);color:#241a00;font-weight:600;padding:6px 10px}
 .set{display:grid;grid-template-columns:22px 1fr 1fr 48px;gap:6px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
 .set.bwset{grid-template-columns:22px 2fr 48px}
@@ -166,7 +172,12 @@ const num = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
 // ---------- defaults (from Nadav's Easy Reps templates) ----------
 const T = (name, ex) => ({ id: uid(), name, ex: ex.map(([n, sets, bw]) => ({ name: n, sets, bw: !!bw })) });
 const DEFAULTS = () => ({
-  settings: { rest: 120, travel: false, restByEx: {}, subs: {}, unit: 'lb' },
+  settings: { rest: 120, travel: false, restByEx: {}, subs: {}, unit: 'lb',
+    // Rep ranges for weight suggestions. A lift without one never gets suggestions.
+    prog: { 'pull ups': [6, 10], 'standing dumbbell press': [6, 10], 'ring dips': [8, 12], 'dumbbell bicep curl': [8, 12] },
+    // What the PowerBlocks can be set to: each 10 lb goes x0, x5, x7.5.
+    dbLadder: [5, 10, 15, 17.5, 20, 25, 27.5, 30, 35, 37.5, 40, 45, 47.5, 50, 55, 57.5, 60, 65, 67.5, 70],
+    beltStep: 2.5 },
   kinds: { 'ring dips':'addon', 'pull ups':'addon', 'ring push ups':'addon',
            'standing dumbbell press':'load', 'dumbbell bicep curl':'load' },
   templates: [
@@ -331,6 +342,7 @@ function setsText(sets, bw, unit = '') {
 }
 function prefill(ex) {
   const last = lastFor(ex.name, ex.bw);
+  delete ex.sug;
   ex.last = last ? last.sets.map(s => ({ w: s.w, r: s.r })) : null;
   ex.lastDate = last ? last.date : null;
   const done = ex.sets.filter(s => s.done);
@@ -383,6 +395,57 @@ function cmp(s, l, bw) {
   return a > b ? 'up' : 'down';
 }
 const SYM = { up: '▲', down: '▼', eq: '=' };
+
+// ---------- weight suggestions ----------
+// Double progression. Reps climb inside a range; once every set reaches the
+// top, add weight. Back off ~10% when the worst set falls under the range two
+// sessions running -- that is a slide. A flat plateau is different: when
+// PROG_STALL sessions in a row fail to beat the best total but reps are still
+// inside the range, a small step up breaks it better than a reset does. Only lifts with a range get this, and only weighted.
+// Dismissing lasts for today's workout; next time it asks again if it still fits.
+const PROG_STALL = 5;
+const progRange = name => db.settings.prog[key(name)] || null;
+function weightedHistory(name) {
+  const k = key(name), out = [];
+  for (const s of db.sessions) for (const e of s.exercises) {
+    if (key(e.name) !== k) continue;
+    const ws = e.sets.filter(x => x.w > 0); if (!ws.length) continue;
+    const w = Math.max(...ws.map(x => x.w)), reps = ws.filter(x => x.w === w).map(x => x.r);
+    out.push({ w, reps, total: reps.reduce((a, b) => a + b, 0) });
+  }
+  return out;
+}
+function stepUp(name, w) {
+  if (kindOf(name) !== 'load') return Math.round((w + db.settings.beltStep) * 100) / 100;
+  const v = db.settings.dbLadder.find(x => x > w); return v == null ? null : v;
+}
+function stepDown(name, w) {
+  const t = w * .9;
+  if (kindOf(name) !== 'load') {
+    const st = db.settings.beltStep, v = Math.min(Math.round(t / st) * st, w - st);
+    return v > 0 ? Math.round(v * 100) / 100 : null;
+  }
+  const below = db.settings.dbLadder.filter(x => x < w);
+  return below.length ? below.reduce((a, b) => Math.abs(b - t) < Math.abs(a - t) ? b : a) : null;
+}
+function suggestFor(ex) {
+  if (ex.bw || ex.sug || ex.sets.some(s => s.done)) return null;
+  const rg = progRange(ex.name); if (!rg) return null;
+  const [lo, hi] = rg, h = weightedHistory(ex.name), L = h[h.length - 1];
+  if (!L) return null;
+  const W = L.w;
+  const up = why => { const to = stepUp(ex.name, W); return to == null ? null : { dir: 'up', to, lo, why }; };
+  if (L.reps.every(r => r >= hi)) return up(`${L.reps.join(', ')} at ${W}`);
+  const run = [];
+  for (let i = h.length - 1; i >= 0 && h[i].w === W; i--) run.unshift(h[i]);
+  const P = run[run.length - 2];
+  if (P && Math.min(...L.reps) < lo && Math.min(...P.reps) < lo) {
+    const to = stepDown(ex.name, W);
+    return to == null ? null : { dir: 'down', to, lo, why: `under ${lo} reps twice` };
+  }
+  const best = Math.max(...run.map(x => x.total)), since = run.length - 1 - run.findIndex(x => x.total === best);
+  return since >= PROG_STALL ? up(`stuck ${since} sessions at ${W}`) : null;
+}
 
 // ---------- views ----------
 let view = 'home', openSess = null, editing = null, editWas = '';
@@ -451,6 +514,8 @@ function vEx(ex, i) {
   if (ex.orig) h += `<div class="last">Swapped in for ${esc(ex.orig)}</div>`;
   if (ex.last) h += `<div class="last">Last ${kind === 'addon' ? (ex.bw ? 'bodyweight' : 'weighted') : ''} · ${fmtD(ex.lastDate)}: <b>${setsText(ex.last, ex.bw)}</b></div>`;
   else h += `<div class="last">No ${kind === 'addon' ? (ex.bw ? 'bodyweight ' : 'weighted ') : ''}history yet</div>`;
+  const sg = suggestFor(ex);
+  if (sg) h += `<div class="sugnote ${sg.dir}"><span>${sg.dir === 'up' ? '↑' : '↓'} <b>${kind === 'addon' ? '+' : ''}${sg.to} lb</b> · ${esc(sg.why)}</span><button class="y" data-act="sugYes" data-i="${i}">Use</button><button class="x" data-act="sugNo" data-i="${i}" aria-label="Dismiss">✕</button></div>`;
   if (db.settings.travel && kind === 'load' && !ex.sets.some(s => s.done)) h += `<div class="swapnote"><span>No weights today?</span><button data-act="swap" data-i="${i}">Swap</button></div>`;
   ex.sets.forEach((s, j) => h += vSet(ex, i, s, j));
   h += `<div class="rowbtns"><button data-act="addSet" data-i="${i}">+ Set</button><button data-act="delSet" data-i="${i}">− Set</button></div></div>`;
@@ -612,6 +677,8 @@ function vSettings() {
   ${pushOn() ? `<button class="big" data-act="pushTest" style="margin-bottom:10px">Send a test in 6 seconds</button>` : ''}
   <div class="card"><b>Travel swaps</b><div class="mut small" style="margin:2px 0 8px">Remembered when you swap a weights exercise in travel mode.</div>
   ${Object.keys(db.settings.subs).length ? Object.entries(db.settings.subs).map(([k, v]) => `<div class="row" style="align-items:center;margin:4px 0"><span>${esc(canonFromKey(k))} → ${esc(v)}</span><button style="flex:none" data-act="delSub" data-k="${esc(k)}">✕</button></div>`).join('') : '<div class="mut small">None yet</div>'}</div>
+  <div class="card"><b>Weight steps</b><div class="mut small" style="margin:8px 0 4px">Dumbbell weights</div><input id="ladder" inputmode="decimal" value="${db.settings.dbLadder.join(', ')}">
+  <div class="mut small" style="margin:8px 0 4px">Belt step (dips, pull-ups), lb</div><input id="beltStep" inputmode="decimal" value="${db.settings.beltStep}"></div>
   <div class="card"><b>Automatic backup</b><div class="mut small" id="syncLine" style="margin:2px 0 8px">${esc(syncLabel())}</div>
   <div class="mut small" style="margin:2px 0 8px">Sync code. Write this down somewhere that is not this phone \u2014 it is the only way to get your history onto a new one.<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;margin-top:4px;-webkit-user-select:all;user-select:all">${esc(syncCode())}</div></div>
   <div class="row"><button data-act="syncNow">Back up now</button><button data-act="restore">Restore from code</button></div>
@@ -941,6 +1008,26 @@ const act = {
     if (sc === 'future') { const pos = e => { const k = a.findIndex(x => key(x.orig || x.name) === key(e.name)); return k < 0 ? 999 : k; }; t.ex.sort((x, y) => pos(x) - pos(y)); }
     save(); render();
   },
+  sugYes(b) {
+    const ex = db.active.exercises[b.dataset.i], sg = suggestFor(ex); if (!sg) return;
+    ex.sets.forEach(s => { if (!s.done) { s.w = sg.to; if (sg.dir === 'up') s.r = sg.lo; } });
+    ex.sug = 'yes'; save(); render();
+  },
+  sugNo(b) { db.active.exercises[b.dataset.i].sug = 'no'; save(); render(); },
+  progSet(b) {
+    const ex = db.active.exercises[b.dataset.i], k = key(ex.name), on = db.settings.prog[k], rg = on || [8, 12];
+    sheet(`<h3>Weight suggestions</h3><div class="mut small">${esc(ex.name)} rep range</div>
+      <div class="row" style="align-items:center;margin:10px 0"><input id="pgLo" inputmode="numeric" value="${rg[0]}"><span>to</span><input id="pgHi" inputmode="numeric" value="${rg[1]}"></div>
+      <button class="pri big" id="pgS">Save</button>
+      ${on ? '<button class="big" id="pgOff" style="margin-top:8px">Turn off</button>' : ''}
+      <button class="big" style="margin-top:8px;background:none" onclick="closeSheet()">Cancel</button>`);
+    $('#pgS').onclick = () => {
+      const lo = Math.round(num($('#pgLo').value)), hi = Math.round(num($('#pgHi').value));
+      if (!(lo > 0 && hi > lo)) return toast('Bottom has to be below top');
+      db.settings.prog[k] = [lo, hi]; delete ex.sug; closeSheet(); save(); render();
+    };
+    if ($('#pgOff')) $('#pgOff').onclick = () => { delete db.settings.prog[k]; closeSheet(); save(); render(); };
+  },
   toggleBw(b) { const ex = db.active.exercises[b.dataset.i]; ex.bw = !ex.bw; prefill(ex); save(); render(); },
   rest(b) {
     const ex = db.active.exercises[b.dataset.i];
@@ -996,6 +1083,7 @@ const act = {
     sheet(`<h3>${esc(db.active.exercises[i].name)}</h3><div class="list">
       <button data-act="swap" data-i="${i}">Swap for another exercise…</button>
       <button data-act="reorder" data-v="workout">Reorder exercises…</button>
+      ${kindOf(db.active.exercises[i].name) !== 'bw' ? `<button data-act="progSet" data-i="${i}">Weight suggestions (${progRange(db.active.exercises[i].name) ? progRange(db.active.exercises[i].name).join('–') + ' reps' : 'off'})…</button>` : ''}
       <button data-act="exKind" data-i="${i}">Change type (${KIND_LABEL[kindOf(db.active.exercises[i].name)]})</button>
       <button class="danger" data-act="delEx" data-i="${i}">Remove…</button></div>`);
   },
@@ -1169,6 +1257,13 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   primeAudio(); wake();
   const f = act[b.dataset.act]; if (f) f(b, e);
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'ladder') {
+    const v = [...new Set(e.target.value.split(/[^0-9.]+/).map(num).filter(x => x > 0))].sort((a, b) => a - b);
+    if (v.length) { db.settings.dbLadder = v; save(); } render(); return;
+  }
+  if (e.target.id === 'beltStep') { const v = num(e.target.value); if (v > 0) { db.settings.beltStep = v; save(); } render(); return; }
 });
 document.addEventListener('change', e => { if (e.target.id === 'progEx') { hs.ex = e.target.value; hs.pt = null; const k = kindOf(hs.ex); hs.bw = k === 'bw'; render(); } });
 // Drag to reorder. Pointer events rather than HTML5 drag-and-drop, which iOS
