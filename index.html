@@ -167,6 +167,9 @@ const canon = n => ALIAS[clean(n).toLowerCase()] || clean(n);
 const key = n => canon(n).toLowerCase();
 const fmtT = s => { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const fmtD = t => new Date(t).toLocaleDateString(undefined, { weekday:'short', month:'short', day:'numeric' });
+const fmtStart = t => new Date(t).toLocaleString(undefined, { weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
+// A workout left open past this was almost certainly finished and forgotten.
+const STALE_MS = 12 * 3600e3;
 const num = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
 
 // ---------- defaults (from Nadav's Easy Reps templates) ----------
@@ -471,7 +474,7 @@ function vHome() {
     <div class="mut small" style="margin:4px 0 10px">If you have used Lift Log before, restore from your sync code — nothing gets backed up until you do. Starting fresh is fine too, but write the code below down first. It is the only way back.</div>
     <button class="pri big" data-act="restore">Restore from code</button>
     <div class="code">${esc(syncCode())}</div></div>`;
-  if (a) h += `<div class="card"><div class="mut small">${a.pausedAt ? 'Paused ' + fmtD(a.pausedAt) : a.start ? 'In progress' : 'Open, not started'}</div><div style="font-size:18px;font-weight:700;margin:2px 0 10px">${esc(a.name)}${a.start ? ' · <span data-elapsed></span>' : ''}</div><button class="pri big" data-act="resume">${a.start ? 'Resume' : 'Open'}</button></div>`;
+  if (a) h += `<div class="card"><div class="mut small">${a.pausedAt ? 'Paused ' + fmtD(a.pausedAt) : a.start ? 'In progress' : 'Open, not started'}${a.start ? ' · started ' + fmtStart(a.start) : ''}</div><div style="font-size:18px;font-weight:700;margin:2px 0 10px">${esc(a.name)}${a.start ? ' · <span data-elapsed></span>' : ''}</div><button class="pri big" data-act="resume">${a.start ? 'Resume' : 'Open'}</button></div>`;
   if (!db.imported && !db.sessions.length) h += `<div class="card"><b>Bring in your Easy Reps history</b><div class="mut small" style="margin:4px 0 10px">Pick the History CSV you exported so "last time" numbers show up from day one.</div><button class="pri" data-act="import">Import CSV</button> <button data-act="dismissImport">Skip</button></div>`;
   h += travelSwitch();
   h += `<h2>Up next</h2>`;
@@ -1143,7 +1146,16 @@ const act = {
     const doneCount = a.exercises.reduce((n, e) => n + e.sets.filter(s => s.done).length, 0);
     if (!doneCount) { if (await ask('No sets checked off yet. Discard this workout?', 'Discard', true)) act.discard(null, true); return; }
     const t = db.templates.find(x => x.id === a.tmplId);
-    sheet(`<h3>Finish workout?</h3><div class="mut" style="margin-bottom:12px">${doneCount} sets logged.</div>
+    // Left open for days, the clock is meaningless: ask when it happened and how
+    // long it took, defaulting to the start day and the last time this workout ran.
+    let stale = '';
+    if (a.start && Date.now() - a.start > STALE_MS) {
+      const prev = [...db.sessions].reverse().find(x => x.name === a.name);
+      const mins = prev ? Math.max(1, Math.round((prev.end - prev.start) / 60000)) : 60;
+      stale = `<div class="mut small" style="margin-bottom:8px">Open since ${esc(fmtStart(a.start))}.</div>
+      <div class="row" style="margin-bottom:12px"><input id="fDate" type="date" value="${dateVal(a.start)}"><input id="fMin" type="number" inputmode="numeric" min="1" value="${mins}" style="max-width:90px"><span class="mut small" style="align-self:center">min</span></div>`;
+    }
+    sheet(`<h3>Finish workout?</h3><div class="mut" style="margin-bottom:12px">${doneCount} sets logged.</div>${stale}
       ${!t ? `<input id="saveAs" placeholder="Save as a new template (optional name)" style="margin-bottom:12px">` : ''}
       <button class="pri big" data-act="doFinish">Save</button><button class="big" style="margin-top:8px;background:none" onclick="closeSheet()">Keep going</button>`);
   },
@@ -1158,8 +1170,14 @@ const act = {
     }).filter(e => e.sets.length);
     // Duration is read everywhere as end − start, so a paused stretch comes out by
     // moving start forward rather than by adding a field every reader must know about.
-    const end = Date.now();
-    const sess = { id: a.id, name: saveAs || a.name, start: a.start ? end - workedMs(a) : (a.opened || end), end, exercises: exercises.map(({ name, sets }) => ({ name, sets })) };
+    let end = Date.now(), start = a.start ? end - workedMs(a) : (a.opened || end);
+    const fd = $('#fDate'), fm = $('#fMin');
+    if (fd && fd.value && num(fm && fm.value) > 0) {
+      const [y, mo, da] = fd.value.split('-').map(Number), d = new Date(a.start);
+      d.setFullYear(y, mo - 1, da);
+      end = Math.min(Date.now(), d.getTime() + num(fm.value) * 60000); start = end - num(fm.value) * 60000;
+    }
+    const sess = { id: a.id, name: saveAs || a.name, start, end, exercises: exercises.map(({ name, sets }) => ({ name, sets })) };
     if (saveAs) db.templates.push({ id: uid(), name: saveAs, ex: exercises.map(e => ({ name: e.name, sets: e.sets.length, bw: e.bw })) });
     db.sessions.push(sess); db.active = null; db.timer = null; save(); closeSheet();
     try { wl && wl.release(); } catch (e) {}
